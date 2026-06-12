@@ -1,0 +1,23 @@
+{
+  "name": "@bruncsoft/connect",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Bruncsoft Connect — a self-hosted integration hub. Connect your sites through one local API, secured by a key only you hold. Nothing runs on anyone else's server.",
+  "bin": {
+    "bruncsoft-connect": "bin/connect.js"
+  },
+  "scripts": {
+    "init": "node bin/connect.js init",
+    "start": "node bin/connect.js start",
+    "test": "node --test test/connect.test.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.9.0",
+    "express": "^5.2.1",
+    "helmet": "^8.1.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
