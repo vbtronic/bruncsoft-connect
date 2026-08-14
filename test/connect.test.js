@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { generateKey, keyHash, keyPrefix, looksValid, verifyKey } from '../src/key.js';
+import { generateKey, keyHash, keyPrefix, looksValid, verifyKey, keyKind } from '../src/key.js';
 import { openDb, setKey, getConfig } from '../src/db.js';
 import { createApp } from '../src/app.js';
 
@@ -34,6 +34,21 @@ test('key: two generated keys never collide', () => {
   const seen = new Set();
   for (let i = 0; i < 1000; i++) seen.add(generateKey());
   assert.equal(seen.size, 1000);
+});
+
+test('key: admin and site keys are distinguishable and not interchangeable', () => {
+  const admin = generateKey('admin');
+  const site  = generateKey('site');
+  assert.equal(keyKind(admin), 'admin');
+  assert.equal(keyKind(site), 'site');
+  // 'bscs_' must not read as the 'bsc_' prefix, or a site key would pass as admin.
+  assert.ok(site.startsWith('bscs_'));
+  assert.equal(admin.startsWith('bscs_'), false);
+  // Asking for one kind rejects the other, even though both are structurally sound.
+  assert.equal(looksValid(site, 'admin'), false);
+  assert.equal(looksValid(admin, 'site'), false);
+  assert.equal(verifyKey(site, keyHash(site), 'admin'), false);
+  assert.ok(verifyKey(site, keyHash(site), 'site'));
 });
 
 // ── API integration tests ─────────────────────────────────────────────────────
@@ -90,6 +105,85 @@ test('sites: create, list, delete', async () => {
 
   assert.equal((await del(`/sites/${site.slug}`)).status, 200);
   assert.equal((await del(`/sites/${site.slug}`)).status, 404);
+});
+
+test('sites: registering a site issues that site its own key', async () => {
+  const a = await (await post('/sites', { name: 'Site A' })).json();
+  const b = await (await post('/sites', { name: 'Site B' })).json();
+  assert.ok(a.key.startsWith('bscs_'));
+  assert.ok(b.key.startsWith('bscs_'));
+  assert.notEqual(a.key, b.key); // the whole point: every site holds a different secret
+
+  // Listing shows a label and never the key itself.
+  const list = await (await get('/sites')).json();
+  const row = list.find(s => s.slug === a.slug);
+  assert.ok(row.key.prefix.startsWith('bscs_'));
+  assert.equal(JSON.stringify(list).includes(a.key), false);
+});
+
+test('site key: may run a connection, may not manage anything', async () => {
+  const site = await (await post('/sites', { name: 'Pusher' })).json();
+  const siteHdrs = { 'Content-Type': 'application/json', Authorization: `Bearer ${site.key}` };
+  const conn = await (await post('/connections', {
+    name: 'echo for site key',
+    steps: [{ type: 'transform', output: { got: '{{input.value}}' } }],
+  })).json();
+
+  // Allowed: push in, read the latest result out.
+  const ran = await (await post(`/c/${conn.slug}/in`, { value: 'from-site' }, siteHdrs)).json();
+  assert.equal(ran.result.got, 'from-site');
+  assert.equal((await (await get(`/c/${conn.slug}/out`, siteHdrs)).json()).result.got, 'from-site');
+
+  // Refused: managing sites, connections or keys, and reading other sites' history.
+  assert.equal((await get('/sites', siteHdrs)).status, 403);
+  assert.equal((await post('/sites', { name: 'Sneaky' }, siteHdrs)).status, 403);
+  assert.equal((await post(`/sites/${site.slug}/key`, {}, siteHdrs)).status, 403);
+  assert.equal((await get('/connections', siteHdrs)).status, 403);
+  assert.equal((await get(`/c/${conn.slug}/runs`, siteHdrs)).status, 403);
+
+  // The admin key sees who pushed it.
+  const runs = await (await get(`/c/${conn.slug}/runs`)).json();
+  assert.equal(runs[0].pushed_by, site.slug);
+});
+
+test('site key: rotation and revocation cut the old key off', async () => {
+  const site = await (await post('/sites', { name: 'Rotator' })).json();
+  const conn = await (await post('/connections', {
+    name: 'echo for rotation',
+    steps: [{ type: 'transform', output: { got: '{{input.value}}' } }],
+  })).json();
+  const withKey = k => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${k}` });
+  const push = k => post(`/c/${conn.slug}/in`, { value: 'x' }, withKey(k));
+
+  assert.equal((await push(site.key)).status, 200);
+
+  const rotated = await (await post(`/sites/${site.slug}/key`, {})).json();
+  assert.notEqual(rotated.key, site.key);
+  assert.equal((await push(site.key)).status, 401);  // old key is dead the moment it is replaced
+  assert.equal((await push(rotated.key)).status, 200);
+
+  assert.equal((await del(`/sites/${site.slug}/key`)).status, 200);
+  assert.equal((await push(rotated.key)).status, 401);
+  assert.equal((await del(`/sites/${site.slug}/key`)).status, 404); // nothing left to revoke
+});
+
+test('site key: one site\'s key is not another site\'s key', async () => {
+  const one = await (await post('/sites', { name: 'Tenant one' })).json();
+  const two = await (await post('/sites', { name: 'Tenant two' })).json();
+  const conn = await (await post('/connections', {
+    name: 'echo for tenants',
+    steps: [{ type: 'transform', output: { got: '{{input.value}}' } }],
+  })).json();
+  const hdr = k => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${k}` });
+
+  await post(`/c/${conn.slug}/in`, { value: 'one' }, hdr(one.key));
+  await post(`/c/${conn.slug}/in`, { value: 'two' }, hdr(two.key));
+  const runs = await (await get(`/c/${conn.slug}/runs`)).json();
+  assert.deepEqual(runs.map(r => r.pushed_by), [two.slug, one.slug]);
+
+  // Deleting a site takes its key with it (FK cascade).
+  assert.equal((await del(`/sites/${one.slug}`)).status, 200);
+  assert.equal((await post(`/c/${conn.slug}/in`, { value: 'one' }, hdr(one.key))).status, 401);
 });
 
 test('connections: validation rejects bad steps', async () => {

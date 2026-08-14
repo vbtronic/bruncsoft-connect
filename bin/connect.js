@@ -1,13 +1,20 @@
 #!/usr/bin/env node
-// Bruncsoft Connect CLI:  init | start | key:rotate
+// Bruncsoft Connect CLI:  init | start | key:rotate | sites | site:add | site:key
 //
-//   bruncsoft-connect init                 # mint the API key (printed once)
-//   bruncsoft-connect start --port 8787     # run the hub
-//   bruncsoft-connect key:rotate            # issue a new key, retire the old one
+//   bruncsoft-connect init                          # mint the ADMIN key (printed once)
+//   bruncsoft-connect start --port 8787              # run the hub
+//   bruncsoft-connect key:rotate                     # new admin key, retire the old one
+//   bruncsoft-connect sites                          # list sites and their key labels
+//   bruncsoft-connect site:add --name "My Shop"      # register a site + issue ITS key
+//   bruncsoft-connect site:key --site my-shop        # rotate one site's key
+//
+// The admin key runs the install. Every connected site gets its OWN key, issued here
+// and verified here — nothing about any key leaves this machine.
 
 import { resolve } from 'path';
-import { openDb, getConfig, setKey } from '../src/db.js';
+import { openDb, getConfig, setKey, setSiteKey, activeSiteKey } from '../src/db.js';
 import { generateKey, keyHash, keyPrefix } from '../src/key.js';
+import { slugify, uniqueSlug } from '../src/util.js';
 import { createApp } from '../src/app.js';
 
 function parseArgs(argv) {
@@ -27,10 +34,18 @@ function parseArgs(argv) {
   return { cmd, opts };
 }
 
-function printKey(key) {
-  console.log('\n  Your API key (shown once — store it now, it is not recoverable):\n');
+function printKey(key, what = 'Your admin API key') {
+  console.log(`\n  ${what} (shown once — store it now, it is not recoverable):\n`);
   console.log(`    ${key}\n`);
   console.log('  Use it as:  Authorization: Bearer <key>   or   x-api-key: <key>\n');
+}
+
+// Issue (or re-issue) the key belonging to one site. Whatever that site held before
+// stops working immediately — a site is never left holding two live keys.
+function issueSiteKey(db, siteId) {
+  const key = generateKey('site');
+  setSiteKey(db, siteId, keyHash(key), keyPrefix(key));
+  return key;
 }
 
 const { cmd, opts } = parseArgs(process.argv.slice(2));
@@ -57,8 +72,40 @@ switch (cmd) {
     if (!getConfig(db)) { console.error('Not initialised. Run `init` first.'); process.exit(1); }
     const key = generateKey();
     setKey(db, keyHash(key), keyPrefix(key));
-    console.log('Key rotated — the previous key no longer works.');
+    console.log('Admin key rotated — the previous one no longer works. Site keys are untouched.');
     printKey(key);
+    break;
+  }
+  case 'sites': {
+    const rows = db.prepare('SELECT id, slug, name, base_url FROM sites ORDER BY id DESC').all();
+    if (!rows.length) { console.log('No sites yet. Add one with `site:add --name "My Shop"`.'); break; }
+    for (const s of rows) {
+      const k = activeSiteKey(db, s.id);
+      console.log(`  ${s.slug.padEnd(24)} ${s.name}`);
+      console.log(`  ${''.padEnd(24)} key: ${k ? `${k.key_prefix}  issued ${k.created_at}  last used ${k.last_used_at || 'never'}` : 'none — rotate to issue one'}`);
+    }
+    break;
+  }
+  case 'site:add': {
+    const name = typeof opts.name === 'string' ? opts.name.trim() : '';
+    if (!name) { console.error('Usage: site:add --name "My Shop" [--url https://shop.example.com]'); process.exit(1); }
+    const url = typeof opts.url === 'string' ? opts.url.trim() : null;
+    if (url) {
+      try { const u = new URL(url); if (!['http:', 'https:'].includes(u.protocol)) throw 0; }
+      catch { console.error('--url must be an http(s) URL.'); process.exit(1); }
+    }
+    const slug = uniqueSlug(db, 'sites', slugify(name));
+    const info = db.prepare('INSERT INTO sites (slug, name, base_url) VALUES (?, ?, ?)').run(slug, name, url);
+    console.log(`Site registered: ${slug}`);
+    printKey(issueSiteKey(db, info.lastInsertRowid), `API key for "${name}" — this site's alone`);
+    break;
+  }
+  case 'site:key': {
+    const slug = typeof opts.site === 'string' ? opts.site.trim() : '';
+    const site = slug && db.prepare('SELECT id, name FROM sites WHERE slug = ?').get(slug);
+    if (!site) { console.error('Usage: site:key --site <slug>   (see `sites`)'); process.exit(1); }
+    console.log(`Rotated the key for ${slug} — its previous key no longer works.`);
+    printKey(issueSiteKey(db, site.id), `New API key for "${site.name}"`);
     break;
   }
   case 'start': {
@@ -73,6 +120,9 @@ switch (cmd) {
     break;
   }
   default:
-    console.log('Usage: bruncsoft-connect <init|start|key:rotate> [--port N] [--host H] [--data DIR] [--restrict-private]');
+    console.log('Usage: bruncsoft-connect <init|start|key:rotate|sites|site:add|site:key>');
+    console.log('       [--port N] [--host H] [--data DIR] [--restrict-private]');
+    console.log('       site:add --name "My Shop" [--url https://shop.example.com]');
+    console.log('       site:key --site <slug>');
     process.exit(cmd ? 1 : 0);
 }

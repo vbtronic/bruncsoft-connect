@@ -3,6 +3,7 @@
 
 import { Router } from 'express';
 import { slugify, uniqueSlug } from '../util.js';
+import { requireAdmin } from '../auth.js';
 import { validateSteps, runPipeline, SKIP } from '../engine.js';
 
 const RUNS_KEPT = 50;
@@ -78,8 +79,11 @@ export function runRouter(db, opts = {}) {
       if (!error && result === SKIP)
         return res.json({ ok: true, skipped: true, reason: 'when condition not met', duration_ms: duration });
 
-      db.prepare('INSERT INTO runs (connection_id, status, input, result, error, duration_ms) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(c.id, error ? 'error' : 'ok', JSON.stringify(req.body ?? {}),
+      // Attribute the run to the site whose key pushed it (null when the admin key did),
+      // so the history says which site sent what.
+      const siteId = req.actor?.type === 'site' ? req.actor.siteId : null;
+      db.prepare('INSERT INTO runs (connection_id, site_id, status, input, result, error, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(c.id, siteId, error ? 'error' : 'ok', JSON.stringify(req.body ?? {}),
              error ? null : JSON.stringify(result ?? null), error, duration);
       db.prepare(
         'DELETE FROM runs WHERE connection_id = ? AND id NOT IN (SELECT id FROM runs WHERE connection_id = ? ORDER BY id DESC LIMIT ?)'
@@ -100,11 +104,15 @@ export function runRouter(db, opts = {}) {
     res.json({ connection: c.slug, result: JSON.parse(run.result), produced_at: run.created_at, duration_ms: run.duration_ms });
   });
 
-  r.get('/:slug/runs', (req, res) => {
+  // History is admin-only: it holds what every site pushed, and one site has no
+  // business reading another's input just because they share a connection.
+  r.get('/:slug/runs', requireAdmin, (req, res) => {
     const c = getConn(req.params.slug);
     if (!c) return res.status(404).json({ error: 'Connection not found.' });
     const runs = db.prepare(
-      'SELECT id, status, input, result, error, duration_ms, created_at FROM runs WHERE connection_id = ? ORDER BY id DESC LIMIT 20'
+      `SELECT r.id, r.status, r.input, r.result, r.error, r.duration_ms, r.created_at, s.slug AS pushed_by
+       FROM runs r LEFT JOIN sites s ON s.id = r.site_id
+       WHERE r.connection_id = ? ORDER BY r.id DESC LIMIT 20`
     ).all(c.id);
     res.json(runs.map(r => ({ ...r, input: JSON.parse(r.input), result: r.result ? JSON.parse(r.result) : null })));
   });
